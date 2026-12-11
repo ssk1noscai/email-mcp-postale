@@ -23,12 +23,11 @@ import ssl
 import logging
 import tempfile
 import uuid
-from datetime import datetime, timedelta, date
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.mime.base import MIMEBase
-from email import encoders
+from datetime import datetime, timedelta, date, timezone
+from email import policy
 from email.header import decode_header
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, getaddresses, make_msgid
 from pathlib import Path
 from typing import Optional
 
@@ -149,8 +148,8 @@ def format_email_summary(msg, include_body=False, max_body_length=500):
     return result
 
 
-def attach_local_files(msg: MIMEMultipart, file_paths: list[str]) -> list[dict]:
-    """Attach local files to a MIME message. Returns list of attached file info."""
+def attach_local_files(msg: EmailMessage, file_paths: list[str]) -> list[dict]:
+    """Attach local files to an EmailMessage. Returns list of attached file info."""
     attached = []
     for fpath in file_paths:
         fpath = fpath.strip()
@@ -166,17 +165,13 @@ def attach_local_files(msg: MIMEMultipart, file_paths: list[str]) -> list[dict]:
         maintype, subtype = ctype.split("/", 1)
 
         with open(p, "rb") as f:
-            part = MIMEBase(maintype, subtype)
-            part.set_payload(f.read())
-        encoders.encode_base64(part)
-        part.add_header("Content-Disposition", "attachment", filename=p.name)
-        msg.attach(part)
+            msg.add_attachment(f.read(), maintype=maintype, subtype=subtype, filename=p.name)
         attached.append({"filename": p.name, "size_kb": round(p.stat().st_size / 1024, 1)})
     return attached
 
 
-def attach_email_attachments(msg: MIMEMultipart, source_attachments) -> list[dict]:
-    """Re-attach attachments from an imap-tools email message to a new MIME message."""
+def attach_email_attachments(msg: EmailMessage, source_attachments) -> list[dict]:
+    """Re-attach attachments from an imap-tools email message to an EmailMessage."""
     attached = []
     for att in source_attachments:
         ctype = att.content_type or "application/octet-stream"
@@ -184,13 +179,145 @@ def attach_email_attachments(msg: MIMEMultipart, source_attachments) -> list[dic
         if not subtype:
             maintype, subtype = "application", "octet-stream"
 
-        part = MIMEBase(maintype, subtype)
-        part.set_payload(att.payload)
-        encoders.encode_base64(part)
-        part.add_header("Content-Disposition", "attachment", filename=att.filename or "attachment")
-        msg.attach(part)
+        msg.add_attachment(
+            att.payload,
+            maintype=maintype,
+            subtype=subtype,
+            filename=att.filename or "attachment",
+        )
         attached.append({"filename": att.filename, "size_kb": round(len(att.payload) / 1024, 1)})
     return attached
+
+
+def get_reply_headers(orig) -> tuple[str, str]:
+    """Extract In-Reply-To and deduplicated References chain from an original message."""
+    headers = orig.headers or {}
+    orig_msg_id = (headers.get("message-id", [""])[0] or "").strip()
+    references_raw = " ".join(headers.get("references", []))
+
+    ref_ids = []
+    seen = set()
+    for ref in references_raw.split():
+        ref = ref.strip()
+        if ref and ref not in seen:
+            seen.add(ref)
+            ref_ids.append(ref)
+    if orig_msg_id and orig_msg_id not in seen:
+        ref_ids.append(orig_msg_id)
+
+    return orig_msg_id, " ".join(ref_ids)
+
+
+def build_email_message(
+    acc: dict,
+    to: str,
+    subject: str,
+    body: str,
+    cc: Optional[str] = None,
+    is_html: bool = False,
+    in_reply_to: Optional[str] = None,
+    references: Optional[str] = None,
+) -> EmailMessage:
+    """Build an RFC 5322-compliant EmailMessage with CRLF policy, Date, and Message-ID."""
+    msg = EmailMessage(policy=policy.SMTP)
+    email_addr = acc["email"].strip()
+    domain = email_addr.split("@", 1)[1] if "@" in email_addr else None
+
+    msg["From"] = formataddr((acc.get("name") or "", email_addr))
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=domain)
+    if cc:
+        msg["Cc"] = cc
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    if references:
+        msg["References"] = references
+
+    if is_html:
+        plain_fallback = re.sub(r"<[^>]+>", "", body)
+        plain_fallback = re.sub(r"\s+", " ", plain_fallback).strip()
+        msg.set_content(plain_fallback, subtype="plain", charset="utf-8")
+        msg.add_alternative(body, subtype="html", charset="utf-8")
+    else:
+        msg.set_content(body, subtype="plain", charset="utf-8")
+
+    return msg
+
+
+def parse_recipients(to: str, cc: Optional[str] = None, bcc: Optional[str] = None) -> list[str]:
+    """Parse recipient email addresses from To, Cc, and Bcc headers."""
+    raw_values = [v for v in (to, cc, bcc) if v]
+    return [addr.strip() for _, addr in getaddresses(raw_values) if addr and addr.strip()]
+
+
+def send_via_smtp(
+    acc: dict,
+    msg: EmailMessage,
+    to: str,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+) -> dict:
+    """Send an EmailMessage via SMTP_SSL and return any refused recipients."""
+    recipients = parse_recipients(to, cc, bcc)
+    if not recipients:
+        raise ValueError("Keine gültigen Empfänger angegeben.")
+
+    context = ssl.create_default_context()
+    with smtplib.SMTP_SSL(acc["smtp_host"], acc["smtp_port"], context=context) as server:
+        server.login(acc["username"], acc["password"])
+        raw_refused = server.sendmail(acc["email"], recipients, msg.as_bytes())
+
+    refused = {}
+    for addr, (code, err) in (raw_refused or {}).items():
+        err_str = err.decode("utf-8", errors="replace") if isinstance(err, bytes) else str(err)
+        refused[addr] = {"code": code, "error": err_str}
+    return refused
+
+
+def append_to_imap_folder(
+    acc: dict,
+    msg: EmailMessage,
+    special_use_flag: str,
+    fallback_names: list[str],
+    msg_flags: list[str],
+    fallback_to_inbox: bool = False,
+) -> Optional[str]:
+    """Append an EmailMessage to an IMAP folder matching a SPECIAL-USE flag or fallback name."""
+    msg_bytes = msg.as_bytes()
+    now_utc = datetime.now(timezone.utc)
+    target_flag = special_use_flag.lower()
+
+    with MailBox(acc["imap_host"], acc["imap_port"]).login(acc["username"], acc["password"]) as mailbox:
+        folders = list(mailbox.folder.list())
+        candidates = []
+        seen = set()
+
+        for f in folders:
+            flags = [str(fl).lower() for fl in (f.flags or ())]
+            if target_flag in flags and f.name not in seen:
+                seen.add(f.name)
+                candidates.append(f.name)
+
+        for name in fallback_names:
+            if name not in seen:
+                seen.add(name)
+                candidates.append(name)
+
+        for folder_name in candidates:
+            try:
+                mailbox.folder.set(folder_name)
+                mailbox.append(msg_bytes, folder_name, dt=now_utc, flag_set=msg_flags)
+                return folder_name
+            except Exception:
+                continue
+
+        if fallback_to_inbox:
+            mailbox.append(msg_bytes, "INBOX", dt=now_utc, flag_set=msg_flags)
+            return "INBOX (Fallback)"
+
+    return None
 
 
 # --- MCP Tools ---
@@ -414,26 +541,25 @@ def send_email(
     """
     acc = get_account(account)
 
-    msg = MIMEMultipart()
-    msg["From"] = f"{acc.get('name', '')} <{acc['email']}>"
-    msg["To"] = to
-    msg["Subject"] = subject
-    if cc:
-        msg["Cc"] = cc
-
     # Handle reply threading
+    in_reply_to = None
+    references = None
     if reply_to_uid:
         with MailBox(acc["imap_host"], acc["imap_port"]).login(acc["username"], acc["password"], initial_folder=reply_folder) as mailbox:
             originals = list(mailbox.fetch(AND(uid=reply_to_uid), mark_seen=False))
             if originals:
-                orig = originals[0]
-                orig_msg_id = orig.headers.get("message-id", [""])[0] if orig.headers else ""
-                if orig_msg_id:
-                    msg["In-Reply-To"] = orig_msg_id
-                    msg["References"] = orig_msg_id
+                in_reply_to, references = get_reply_headers(originals[0])
 
-    content_type = "html" if is_html else "plain"
-    msg.attach(MIMEText(body, content_type, "utf-8"))
+    msg = build_email_message(
+        acc,
+        to=to,
+        subject=subject,
+        body=body,
+        cc=cc,
+        is_html=is_html,
+        in_reply_to=in_reply_to,
+        references=references,
+    )
 
     # Attach local files
     attached = []
@@ -441,15 +567,21 @@ def send_email(
         attached = attach_local_files(msg, attachment_paths.split(","))
 
     # Send via SMTP
-    context = ssl.create_default_context()
-    with smtplib.SMTP_SSL(acc["smtp_host"], acc["smtp_port"], context=context) as server:
-        server.login(acc["username"], acc["password"])
-        recipients = [r.strip() for r in to.split(",")]
-        if cc:
-            recipients += [r.strip() for r in cc.split(",")]
-        if bcc:
-            recipients += [r.strip() for r in bcc.split(",")]
-        server.sendmail(acc["email"], recipients, msg.as_string())
+    refused = send_via_smtp(acc, msg, to, cc=cc, bcc=bcc)
+
+    # Append sent copy to IMAP Sent folder (best-effort, never fail after SMTP succeeded)
+    saved_sent = None
+    try:
+        saved_sent = append_to_imap_folder(
+            acc,
+            msg,
+            "\\Sent",
+            ["Sent", "INBOX.Sent", "Sent Messages", "Sent Items", "Gesendet"],
+            ["\\Seen"],
+            fallback_to_inbox=False,
+        )
+    except Exception as e:
+        logger.warning(f"Could not save copy to Sent folder: {e}")
 
     # Mark original email as Answered + Seen (you actively replied)
     if reply_to_uid:
@@ -459,16 +591,22 @@ def send_email(
         except Exception as e:
             logger.warning(f"Could not set \\Answered flag on {reply_to_uid}: {e}")
 
-    return json.dumps({
-        "status": "sent",
+    result = {
+        "status": "partial" if refused else "sent",
         "from": acc["email"],
         "to": to,
         "subject": subject,
         "cc": cc or "",
         "reply_to_uid": reply_to_uid or "",
+        "message_id": msg["Message-ID"],
+        "sent_folder": saved_sent or "",
         "attachments": attached,
-        "timestamp": datetime.now().isoformat()
-    }, ensure_ascii=False)
+        "timestamp": datetime.now().isoformat(),
+    }
+    if refused:
+        result["refused_recipients"] = refused
+
+    return json.dumps(result, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -499,26 +637,24 @@ def save_draft(
     """
     acc = get_account(account)
 
-    msg = MIMEMultipart()
-    msg["From"] = f"{acc.get('name', '')} <{acc['email']}>"
-    msg["To"] = to
-    msg["Subject"] = subject
-    msg["Date"] = datetime.now().strftime("%a, %d %b %Y %H:%M:%S %z")
-    if cc:
-        msg["Cc"] = cc
-
+    in_reply_to = None
+    references = None
     if reply_to_uid:
         with MailBox(acc["imap_host"], acc["imap_port"]).login(acc["username"], acc["password"], initial_folder=reply_folder) as mailbox:
             originals = list(mailbox.fetch(AND(uid=reply_to_uid), mark_seen=False))
             if originals:
-                orig = originals[0]
-                orig_msg_id = orig.headers.get("message-id", [""])[0] if orig.headers else ""
-                if orig_msg_id:
-                    msg["In-Reply-To"] = orig_msg_id
-                    msg["References"] = orig_msg_id
+                in_reply_to, references = get_reply_headers(originals[0])
 
-    content_type = "html" if is_html else "plain"
-    msg.attach(MIMEText(body, content_type, "utf-8"))
+    msg = build_email_message(
+        acc,
+        to=to,
+        subject=subject,
+        body=body,
+        cc=cc,
+        is_html=is_html,
+        in_reply_to=in_reply_to,
+        references=references,
+    )
 
     # Attach local files
     attached = []
@@ -526,23 +662,14 @@ def save_draft(
         attached = attach_local_files(msg, attachment_paths.split(","))
 
     # Save to Drafts folder via IMAP
-    with MailBox(acc["imap_host"], acc["imap_port"]).login(acc["username"], acc["password"]) as mailbox:
-        # Try common draft folder names
-        draft_folders = ["Drafts", "INBOX.Drafts", "Draft", "Entwürfe", "INBOX.Drafts"]
-        saved_to = None
-        for df in draft_folders:
-            try:
-                mailbox.folder.set(df)
-                mailbox.append(msg.as_bytes(), df, dt=datetime.now())
-                saved_to = df
-                break
-            except Exception:
-                continue
-
-        if not saved_to:
-            # Fallback: append to INBOX with Draft flag
-            mailbox.append(msg.as_bytes(), "INBOX", dt=datetime.now())
-            saved_to = "INBOX (Fallback)"
+    saved_to = append_to_imap_folder(
+        acc,
+        msg,
+        "\\Drafts",
+        ["Drafts", "INBOX.Drafts", "Draft", "Entwürfe"],
+        ["\\Draft", "\\Seen"],
+        fallback_to_inbox=True,
+    )
 
     return json.dumps({
         "status": "draft_saved",
@@ -550,6 +677,7 @@ def save_draft(
         "from": acc["email"],
         "to": to,
         "subject": subject,
+        "message_id": msg["Message-ID"],
         "attachments": attached,
     }, ensure_ascii=False)
 
@@ -1130,18 +1258,8 @@ def forward_email(
 
     orig = messages[0]
 
-    # Build forwarded message
-    msg = MIMEMultipart()
-    msg["From"] = f"{acc.get('name', '')} <{acc['email']}>"
-    msg["To"] = to
-    msg["Subject"] = f"Fwd: {orig.subject or '(kein Betreff)'}"
-    if cc:
-        msg["Cc"] = cc
-
     # Set References header for threading
-    orig_msg_id = (orig.headers.get("message-id", [""])[0] if orig.headers else "").strip()
-    if orig_msg_id:
-        msg["References"] = orig_msg_id
+    _, references = get_reply_headers(orig)
 
     # Build body with forwarded content
     orig_body = orig.text or ""
@@ -1167,7 +1285,15 @@ def forward_email(
     body_parts.append(fwd_header)
     body_parts.append(orig_body)
 
-    msg.attach(MIMEText("".join(body_parts), "plain", "utf-8"))
+    msg = build_email_message(
+        acc,
+        to=to,
+        subject=f"Fwd: {orig.subject or '(kein Betreff)'}",
+        body="".join(body_parts),
+        cc=cc,
+        is_html=False,
+        references=references or None,
+    )
 
     # Re-attach original attachments
     forwarded_attachments = []
@@ -1180,28 +1306,40 @@ def forward_email(
         additional_attached = attach_local_files(msg, additional_attachment_paths.split(","))
 
     # Send via SMTP
-    context = ssl.create_default_context()
-    with smtplib.SMTP_SSL(acc["smtp_host"], acc["smtp_port"], context=context) as server:
-        server.login(acc["username"], acc["password"])
-        recipients = [r.strip() for r in to.split(",")]
-        if cc:
-            recipients += [r.strip() for r in cc.split(",")]
-        if bcc:
-            recipients += [r.strip() for r in bcc.split(",")]
-        server.sendmail(acc["email"], recipients, msg.as_string())
+    refused = send_via_smtp(acc, msg, to, cc=cc, bcc=bcc)
 
-    return json.dumps({
-        "status": "forwarded",
+    # Append sent copy to IMAP Sent folder (best-effort, never fail after SMTP succeeded)
+    saved_sent = None
+    try:
+        saved_sent = append_to_imap_folder(
+            acc,
+            msg,
+            "\\Sent",
+            ["Sent", "INBOX.Sent", "Sent Messages", "Sent Items", "Gesendet"],
+            ["\\Seen"],
+            fallback_to_inbox=False,
+        )
+    except Exception as e:
+        logger.warning(f"Could not save forwarded copy to Sent folder: {e}")
+
+    result = {
+        "status": "partial" if refused else "forwarded",
         "from": acc["email"],
         "to": to,
         "subject": msg["Subject"],
         "cc": cc or "",
         "original_uid": uid,
         "original_from": orig.from_,
+        "message_id": msg["Message-ID"],
+        "sent_folder": saved_sent or "",
         "forwarded_attachments": forwarded_attachments,
         "additional_attachments": additional_attached,
-        "timestamp": datetime.now().isoformat()
-    }, ensure_ascii=False, indent=2)
+        "timestamp": datetime.now().isoformat(),
+    }
+    if refused:
+        result["refused_recipients"] = refused
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
 
 # --- Conversation Tracking Tools ---
